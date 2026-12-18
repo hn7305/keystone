@@ -423,10 +423,10 @@ async def _dual_service_camera(media1, media2, status=lambda service, body: None
         yield server.port, requests
 
 
-async def _discover_path(media1, media2, *, allow_h265: bool) -> str | None:
+async def _discover_path(media1, media2, *, allow_h265: bool, main_width: int = 2560, **camera) -> str | None:
     """Discover on a dual-service camera and return the path of the sub-stream found."""
-    async with _dual_service_camera(media1, media2) as (port, _):
-        sub = await discover_onvif_substream(_PAIRED, main_width=2560, ports=(port,), allow_h265=allow_h265)
+    async with _dual_service_camera(media1, media2, **camera) as (port, _):
+        sub = await discover_onvif_substream(_PAIRED, main_width=main_width, ports=(port,), allow_h265=allow_h265)
     return sub and sub.url.removeprefix("rtsp://admin:pw@127.0.0.1/")
 
 
@@ -449,10 +449,35 @@ async def _discover_path(media1, media2, *, allow_h265: bool) -> str | None:
             None,
             id="paired-stream-on-two-sources",
         ),
+        pytest.param([_A_MAIN], [_A_SUB_H264], "a/sub", id="one-camera-split-across-services"),
+        pytest.param([_B_MAIN], [_B_SUB_H264], None, id="both-services-list-only-the-other-camera"),
+        pytest.param(
+            [_B_MAIN, _B_SUB_H265], [_B_MAIN, _B_SUB_H264], None, id="other-camera-has-substreams-on-both-services"
+        ),
+        pytest.param(
+            [_onvif_profile("main", "H265", 2560, "a/main", "")],
+            [_onvif_profile("b_sub", "H264", 1280, "b/sub", "")],
+            None,
+            id="neither-service-names-a-source",
+        ),
+        pytest.param(
+            [_A_MAIN, _B_MAIN],
+            [_onvif_profile("b_alias", "H265", 2560, "a/main", "srcB"), _A_SUB_H264],
+            None,
+            id="services-disagree-on-the-paired-source",
+        ),
+        pytest.param([_B_MAIN, _B_SUB_H265], None, None, id="other-camera-h265-on-media1-alone"),
+        pytest.param(None, [_B_MAIN, _B_SUB_H265], None, id="other-camera-h265-on-media2-alone"),
+        pytest.param(
+            [_onvif_profile("main", "H265", 2560, "a/main", ""), _onvif_profile("sub", "H265", 1280, "a/sub", "")],
+            None,
+            None,
+            id="h265-substream-without-a-named-source",
+        ),
     ],
 )
 async def test_discovery_keeps_the_paired_source_across_media_services(media1, media2, expected, allow_h265):
-    """A sub-stream from one service must belong to the camera the paired stream matched on either."""
+    """A sub-stream from combined services needs exactly one named source serving the paired stream."""
     assert await _discover_path(media1, media2, allow_h265=allow_h265) == expected
 
 
@@ -479,6 +504,17 @@ async def test_discovery_checks_h264_on_every_media_service_before_h265(media1, 
     assert await _discover_path(media1, media2, allow_h265=True) == with_h265
 
 
+@pytest.mark.parametrize(("camera", "with_h265"), [("a", "a/wide"), ("b", None)])
+async def test_passthrough_adds_only_substreams_of_the_matched_camera(camera, with_h265):
+    """With no paired width, an H.265 main makes a wide H.264 profile a sub-stream: only for the paired camera."""
+    profiles = [
+        _onvif_profile("main", "H265", 2560, f"{camera}/main", f"src-{camera}"),
+        _onvif_profile("wide", "H264", 1920, f"{camera}/wide", f"src-{camera}"),
+    ]
+    assert await _discover_path(profiles, None, allow_h265=False, main_width=0) is None
+    assert await _discover_path(profiles, None, allow_h265=True, main_width=0) == with_h265
+
+
 async def test_discovery_keeps_digest_for_media1_after_media2_falls_back_to_wsse():
     """A camera that rejects WSSE keeps its Media1 H.265 sub-stream when Media2 fails."""
 
@@ -489,6 +525,40 @@ async def test_discovery_keeps_digest_for_media1_after_media2_falls_back_to_wsse
         sub = await discover_onvif_substream(_PAIRED, main_width=2560, ports=(port,), allow_h265=True)
     assert any(service == "media2" and "UsernameToken" in body for service, body in requests)
     assert sub is not None and sub.profile_token == "a_sub_hevc"
+
+
+@pytest.mark.parametrize("allow_h265", [False, True])
+async def test_discovery_hands_wsse_on_from_a_media_service_that_lists_nothing(allow_h265):
+    """Media2 can answer only WSSE requests, without asking for them: Media1's failure already chose WSSE."""
+
+    def wsse_only(service: str, body: str) -> int | None:
+        return None if "UsernameToken" in body else 404
+
+    assert await _discover_path(None, [_A_MAIN, _A_SUB_H264], allow_h265=allow_h265, status=wsse_only) == "a/sub"
+
+
+@pytest.mark.parametrize("allow_h265", [False, True])
+async def test_discovery_needs_the_streams_of_other_sources_to_be_readable(allow_h265):
+    """A stream that can't be read might be the paired one, served by a second source."""
+    b_alias = _onvif_profile("b_alias", "H265", 2560, "a/main", "srcB")
+
+    def fail_b_alias(service: str, body: str) -> int | None:
+        return 500 if "<ProfileToken>b_alias<" in body else None
+
+    media2 = [b_alias, _A_SUB_H264]
+    assert await _discover_path([_A_MAIN, _B_MAIN], media2, allow_h265=allow_h265, status=fail_b_alias) is None
+
+
+@pytest.mark.parametrize("allow_h265", [False, True])
+async def test_discovery_survives_an_unreadable_profile_of_the_paired_camera(allow_h265):
+    """A failed lookup on the matched source hides nothing: it can't be another camera's stream."""
+    broken = _onvif_profile("broken", "JPEG", 640, "a/mjpeg")
+
+    def fail_broken(service: str, body: str) -> int | None:
+        return 500 if "<ProfileToken>broken<" in body else None
+
+    media2 = [_A_MAIN, broken, _A_SUB_H264]
+    assert await _discover_path([_A_MAIN, _A_SUB_H265], media2, allow_h265=allow_h265, status=fail_broken) == "a/sub"
 
 
 async def test_discovery_stops_once_the_paired_source_is_ambiguous():

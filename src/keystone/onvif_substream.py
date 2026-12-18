@@ -707,16 +707,22 @@ async def _discover_on_port(
                 uri_cache[key] = _build_rtsp_url(raw_uri, main_parsed)
         return uri_cache[key]
 
-    async def match_sources(profiles: list[OnvifProfile]) -> set[str]:
-        """Return the sources that serve the paired stream, stopping once they are ambiguous."""
+    async def match_sources(profiles: list[OnvifProfile]) -> tuple[set[str], set[str]]:
+        """Return the sources that serve the paired stream, and those with a stream that can't be read.
+
+        Stops once the paired stream's source is ambiguous.
+        """
         matched: set[str] = set()
+        unread: set[str] = set()
         for profile in profiles:
             url = await profile_url(profile)
-            if url and _same_stream_target(url, stream_url):
+            if url is None:
+                unread.add(profile.source_token)
+            elif _same_stream_target(url, stream_url):
                 matched.add(profile.source_token)
                 if "" in matched or len(matched) > 1:
                     break
-        return matched
+        return matched, unread
 
     async def first_substream(candidates: list[OnvifProfile]) -> OnvifSubstream | None:
         for profile in candidates:
@@ -732,11 +738,12 @@ async def _discover_on_port(
                 )
         return None
 
-    # A camera can list only its main profile on Media1 and the sub-stream on Media2. Profiles
-    # add up across services until one offers an H.264 sub-stream; H.265 waits for them all.
+    # The first service that lists profiles is trusted as before: the paired stream is matched to
+    # a source only when that service names several, and an H.264 sub-stream found there is
+    # returned at once. Any other sub-stream (H.265, or one that takes both services, since each
+    # can list a different camera) must come from the one named source that serves the paired
+    # stream across every profile listed, so another camera's stream is never attached.
     profiles: list[OnvifProfile] = []
-    candidates: list[OnvifProfile] = []
-    paired_sources: set[str] = set()
     for media_url, media_ns, req_body in media_attempts:
         try:
             p_status, p_xml, wsse_created[media_ns] = await _authenticated_soap(
@@ -754,24 +761,34 @@ async def _discover_on_port(
             continue
         found = _parse_profiles(p_xml, media_ns) if p_status == 200 else []
         if not found:
+            # As before, a service that lists nothing hands its WSSE state to the next one.
+            for later_ns in media_urls:
+                wsse_created.setdefault(later_ns, wsse_created[media_ns])
             continue
+        first_service = not profiles
         profiles += found
+        if not first_service:
+            break
 
-        # On multi-source devices (dual-lens cameras, ONVIF NVRs/bridges), match the paired
-        # stream_url to its video source token so we never attach another camera's substream.
-        # Both services share source tokens, so a match on one also holds for the other.
-        eligible = profiles
-        if len({p.source_token for p in profiles}) > 1:
-            paired_sources = paired_sources or await match_sources(profiles)
+        eligible = found
+        if len({p.source_token for p in found}) > 1:
+            paired_sources, _ = await match_sources(found)
             if "" in paired_sources or len(paired_sources) > 1:
                 return True, None
-            eligible = [p for p in profiles if p.source_token in paired_sources]
-
-        candidates = select_substream_profiles(eligible, main_width=main_width, allow_h265=allow_h265)
-        h264_candidates = [p for p in candidates if p.encoding.upper() in _H264_ENCODINGS]
-        if substream := await first_substream(h264_candidates):
+            eligible = [p for p in found if p.source_token in paired_sources]
+        if substream := await first_substream(select_substream_profiles(eligible, main_width=main_width)):
             return True, substream
-    return bool(profiles), await first_substream(candidates)
+
+    # Skip the stream lookups when no listed profile could be a sub-stream.
+    if not select_substream_profiles(profiles, main_width=main_width, allow_h265=allow_h265):
+        return bool(profiles), None
+    # A stream that can't be read might be the paired one, so it has to be the matched source's.
+    paired_sources, unread = await match_sources(profiles)
+    if "" in paired_sources or len(paired_sources) != 1 or not unread <= paired_sources:
+        return True, None
+    eligible = [p for p in profiles if p.source_token in paired_sources]
+    candidates = select_substream_profiles(eligible, main_width=main_width, allow_h265=allow_h265)
+    return True, await first_substream(candidates)
 
 
 async def discover_onvif_substream(
